@@ -54,11 +54,12 @@ function walkFiles(root, skip) {
 const enFiles = () => walkFiles(skillRoot, (r) => r === 'zh-CN' || r === 'zh-me');
 const meFiles = () => walkFiles(meDir, (r) => ME_META.has(r));
 
+// `_` 前缀的 .md 是层内元文件（如说明报告），不是译文，不参与新鲜度跟踪
 function refDocs() {
   if (!fs.existsSync(refDir)) return [];
   return fs
     .readdirSync(refDir, { withFileTypes: true })
-    .filter((e) => e.isFile() && e.name.endsWith('.md'))
+    .filter((e) => e.isFile() && e.name.endsWith('.md') && !e.name.startsWith('_'))
     .map((e) => e.name)
     .sort();
 }

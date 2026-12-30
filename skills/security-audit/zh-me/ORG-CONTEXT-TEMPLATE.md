@@ -1,30 +1,30 @@
-# Security context: <organisation or repository name>
+# 安全上下文（Security context）：<组织或仓库名>
 
 <!--
-A template for the optional organisation context file of this skill (org-context.cjs). Copy it to
-`.security-audit/context.md` in a repository, or give its path with `--org-context <file>` to
-unit-review/plan-units.cjs, diff-review/build-packet.cjs, and unit-review/cross-unit.cjs.
+本 skill 可选组织上下文文件（org-context.cjs）的模板。把它复制到仓库的
+`.security-audit/context.md`，或用 `--org-context <file>` 把路径传给
+unit-review/plan-units.cjs、diff-review/build-packet.cjs 和 unit-review/cross-unit.cjs。
 
-Each `## ` section is one topic. The `Signals:` line under its heading holds the words that select the topic, in
-lower case, with `_` for a word break: a word matches each word of the code that starts with it. A packet gets the
-topics whose words its code uses most, at most 2 KB in all. Put facts that a reviewer cannot read in the code, each
-with the question to ask. The skill does not read comments, and a topic without a Signals: line is not used.
+每个 `## ` 节是一个主题。其标题下的 `Signals:` 行持有选中该主题的词，小写、用
+`_` 表示断词：一个词匹配代码中以它开头的每个词。数据包获得其代码最常使用这些词的
+主题，总计最多 2 KB。写下评审者无法从代码中读到的事实，每条附上要问的问题。本 skill
+不读注释，没有 Signals: 行的主题不会被使用。
 
-Replace each topic below with your own, and delete the topics that you do not use.
+把下面的每个主题替换成你自己的，删掉不用的主题。
 -->
 
-## <Values that your proxies or gateways set>
+## <你的代理或网关设置的值>（Values that your proxies or gateways set）
 Signals: replace_me, replace_me_too
-- <The headers or fields that a proxy sets, overwrites, or removes, and the requests on which it does not.> Does the code read such a value only on a path where the proxy sets it?
+- <代理设置、覆盖或移除的头部或字段，以及它不这样做的请求。> 代码是否只在代理设置该值的路径上读取它？
 
-## <Internal channels that carry identity>
+## <承载身份的内部通道>（Internal channels that carry identity）
 Signals: replace_me, replace_me_too
-- <The internal calls, queues, or metadata that carry a user, tenant, or service identity.> Can a party with less trust set this value on any path?
+- <承载用户、租户或服务身份的内部调用、队列或元数据。> 信任较低的一方能否在任何路径上设置该值？
 
-## <Token and permission model>
+## <令牌与权限模型>（Token and permission model）
 Signals: replace_me, replace_me_too
-- <The principal types, the resource scopes, and the place where each route is mapped to a permission.> Does the code check the permission that the map gives for this route and resource?
+- <主体类型、资源范围，以及每条路由映射到权限的位置。> 代码是否检查映射为该路由和资源给出的权限？
 
-## <Severity rules for shared systems>
+## <共享系统的严重级别规则>（Severity rules for shared systems）
 Signals: replace_me, replace_me_too
-- <How to rate a defect in a process or store that more than one tenant shares.> Which tenants does the result reach?
+- <如何评价多于一个租户共享的进程或存储中的缺陷。> 结果会触及哪些租户？

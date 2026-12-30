@@ -8,8 +8,11 @@
 //   显式提供时才覆盖——上游测试要求 prompt-parts 的共享文本全库唯一，
 //   逐字节拷贝进 zh-me 会让 attack-classes.test.cjs 失败。
 //   zh-CN 是纯参照层，不安装，只做过时报告。
+// 基准：manifest.json 的 sources 为每个文件记录一组上游来源的 blob 哈希
+//   {文件: {上游文件: 哈希}}；任一来源变化即过时。没有来源的是个人文件。
+//   `_` 前缀的文件是层内元文件：不安装，也不计新鲜度。
 // 过时语义：zh-me 过时照常安装并警告（自用版是权威，警告只是移植提醒）；
-//   zh-CN 过时仅列入报告。移植/重译完成后用 --record 重记基准。
+//   zh-CN 过时仅列入报告。移植完成后用 --record 重记基准。
 
 const fs = require('fs');
 const path = require('path');
@@ -27,6 +30,8 @@ function fail(msg) {
   console.error('错误: ' + msg);
   process.exit(1);
 }
+
+const isLayerMeta = (rel) => path.posix.basename(rel).startsWith('_');
 
 function walkFiles(root, skip) {
   const files = new Map();
@@ -52,14 +57,13 @@ function walkFiles(root, skip) {
 }
 
 const enFiles = () => walkFiles(skillRoot, (r) => r === 'zh-CN' || r === 'zh-me');
-const meFiles = () => walkFiles(meDir, (r) => ME_META.has(r));
+const meFiles = () => walkFiles(meDir, (r) => ME_META.has(r) || isLayerMeta(r));
 
-// `_` 前缀的 .md 是层内元文件（如说明报告），不是译文，不参与新鲜度跟踪
 function refDocs() {
   if (!fs.existsSync(refDir)) return [];
   return fs
     .readdirSync(refDir, { withFileTypes: true })
-    .filter((e) => e.isFile() && e.name.endsWith('.md') && !e.name.startsWith('_'))
+    .filter((e) => e.isFile() && e.name.endsWith('.md') && !isLayerMeta(e.name))
     .map((e) => e.name)
     .sort();
 }
@@ -68,10 +72,15 @@ function sha256(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
-// git blob 哈希（sha1("blob <len>\0" + 内容)），用于记录文件对应的英文版本
+// git blob 哈希（sha1("blob <len>\0" + 内容)），用于记录文件对应的上游版本
 function gitBlobHash(buf) {
   return crypto.createHash('sha1').update('blob ' + buf.length + '\0').update(buf).digest('hex');
 }
+
+const blobOf = (rel) => {
+  const abs = path.join(skillRoot, rel);
+  return fs.existsSync(abs) ? gitBlobHash(fs.readFileSync(abs)) : null;
+};
 
 function printList(label, items) {
   if (!items.length) return;
@@ -107,23 +116,27 @@ function removeEmptyDirs(root) {
   }
 }
 
-function loadManifest(p) {
+function loadSources(p) {
   try {
     const m = JSON.parse(fs.readFileSync(p, 'utf8'));
-    if (!m || typeof m !== 'object' || typeof m.translatedFrom !== 'object') {
-      fail(p + ' 格式不正确（需要 {"translatedFrom": {...}}）');
+    if (!m || typeof m !== 'object' || typeof m.sources !== 'object') {
+      fail(p + ' 格式不正确（需要 {"sources": {文件: {上游文件: 哈希}}}）');
     }
-    return m;
+    return m.sources;
   } catch (err) {
-    if (err.code === 'ENOENT') return { translatedFrom: {} };
+    if (err.code === 'ENOENT') return {};
     fail('无法解析 ' + p + ': ' + err.message);
   }
 }
 
-function saveManifest(p, m) {
+function saveSources(p, sources) {
   const ordered = {};
-  for (const k of Object.keys(m.translatedFrom).sort()) ordered[k] = m.translatedFrom[k];
-  fs.writeFileSync(p, JSON.stringify({ translatedFrom: ordered }, null, 2) + '\n');
+  for (const k of Object.keys(sources).sort()) {
+    const entry = {};
+    for (const s of Object.keys(sources[k]).sort()) entry[s] = sources[k][s];
+    ordered[k] = entry;
+  }
+  fs.writeFileSync(p, JSON.stringify({ sources: ordered }, null, 2) + '\n');
 }
 
 const OPERATIONAL_MD = new Set(['prompt-parts.md']);
@@ -139,70 +152,126 @@ function buildImage(en, mine) {
   return image;
 }
 
-// 返回 { fresh, stale, identical }：identical 指与当前英文逐字节相同（天然新鲜）
-function checkLayer(docRels, base, layerDir) {
+// 返回 { fresh, stale, identical, personal }：identical 指与同名英文逐字节相同
+// （天然新鲜）；personal 指没有上游来源的个人文件。
+function checkLayer(rels, sources, layerDir) {
   const fresh = [];
   const stale = [];
   const identical = [];
-  for (const rel of docRels) {
-    const enAbs = path.join(skillRoot, rel);
-    if (!fs.existsSync(enAbs)) {
-      stale.push(rel + '（英文原文件已不存在）');
+  const personal = [];
+  for (const rel of rels) {
+    const src = sources[rel];
+    if (!src || !Object.keys(src).length) {
+      personal.push(rel);
       continue;
     }
-    const enBuf = fs.readFileSync(enAbs);
-    if (base[rel] === gitBlobHash(enBuf)) fresh.push(rel);
-    else if (sha256(fs.readFileSync(path.join(layerDir, rel))) === sha256(enBuf)) identical.push(rel);
-    else stale.push(rel);
+    const changed = Object.keys(src).filter((s) => blobOf(s) !== src[s]);
+    if (!changed.length) {
+      fresh.push(rel);
+      continue;
+    }
+    const same = path.join(skillRoot, rel);
+    if (fs.existsSync(same) && sha256(fs.readFileSync(same)) === sha256(fs.readFileSync(path.join(layerDir, rel)))) {
+      identical.push(rel);
+    } else {
+      stale.push(rel + '（来源有变: ' + changed.join(', ') + '）');
+    }
   }
-  return { fresh, stale, identical };
+  return { fresh, stale, identical, personal };
+}
+
+const norm = (s) => s.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ').trim();
+
+// 悬空链接检查（只警告）：zh-me 文档的相对链接须指向安装镜像内的文件；
+// anchor 宽松匹配，兼容 `中文（English）` 双语标题。
+function brokenLinks(mine, image) {
+  const broken = [];
+  for (const [rel, abs] of mine) {
+    if (!rel.endsWith('.md')) continue;
+    for (const m of fs.readFileSync(abs, 'utf8').matchAll(/\]\(([^)\s]+)\)/g)) {
+      const target = m[1];
+      if (/^(https?:|mailto:)/.test(target)) continue;
+      const [filePart, anchor] = target.split('#');
+      const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(rel), filePart));
+      if (!image.has(resolved)) {
+        broken.push(rel + ' -> ' + target + '（目标未安装）');
+        continue;
+      }
+      if (anchor && !norm(fs.readFileSync(image.get(resolved), 'utf8')).includes(norm(decodeURIComponent(anchor)))) {
+        broken.push(rel + ' -> ' + target + '（章节未找到）');
+      }
+    }
+  }
+  return broken;
+}
+
+// 用法: --record [zh-CN/]<文件>... [--from <上游文件>...]
+// 不给 --from 时沿用已记录的来源；新文件取同名英文文件（存在时）。
+function recordLayer(dir, label, existing, targets, from) {
+  if (!targets.length) return;
+  const p = path.join(dir, 'manifest.json');
+  const sources = loadSources(p);
+  const done = [];
+  for (const rel of targets) {
+    if (!fs.existsSync(path.join(dir, rel))) {
+      console.log('跳过 ' + rel + '：该层中不存在');
+      continue;
+    }
+    let list = from;
+    if (!list) {
+      list = sources[rel] && Object.keys(sources[rel]).length
+        ? Object.keys(sources[rel])
+        : fs.existsSync(path.join(skillRoot, rel)) ? [rel] : [];
+    }
+    const entry = {};
+    for (const s of list) {
+      const hash = blobOf(s);
+      if (!hash) {
+        console.log('跳过来源 ' + s + '：英文树中不存在');
+        continue;
+      }
+      entry[s] = hash;
+    }
+    if (!Object.keys(entry).length) {
+      console.log('跳过 ' + rel + '：无上游来源（个人文件用 --from 指定）');
+      continue;
+    }
+    sources[rel] = entry;
+    done.push(rel);
+  }
+  for (const rel of Object.keys(sources)) {
+    if (!existing.includes(rel)) delete sources[rel];
+  }
+  saveSources(p, sources);
+  console.log(label + ' 已记录基准: ' + (done.join(', ') || '无'));
 }
 
 function record(args) {
+  const at = args.indexOf('--from');
+  const targets = at < 0 ? args : args.slice(0, at);
+  const from = at < 0 ? null : args.slice(at + 1);
+  if (from && !from.length) fail('--from 后面需要至少一个上游文件');
+
   const meTargets = [];
   const refTargets = [];
-  if (!args.length) meTargets.push(...meFiles().keys());
-  for (const a of args) {
-    if (a === 'zh-CN') refTargets.push(...refDocs());
-    else if (a.startsWith('zh-CN/')) refTargets.push(a.slice('zh-CN/'.length));
-    else meTargets.push(a);
+  if (!targets.length && !from) meTargets.push(...meFiles().keys());
+  for (const t of targets) {
+    if (t === 'zh-CN') refTargets.push(...refDocs());
+    else if (t.startsWith('zh-CN/')) refTargets.push(t.slice('zh-CN/'.length));
+    else meTargets.push(t);
   }
+  recordLayer(meDir, 'zh-me', [...meFiles().keys()], meTargets, from);
+  recordLayer(refDir, 'zh-CN', refDocs(), refTargets, from);
+}
 
-  if (meTargets.length) {
-    const m = loadManifest(path.join(meDir, 'manifest.json'));
-    const done = [];
-    for (const rel of meTargets) {
-      if (!fs.existsSync(path.join(meDir, rel))) {
-        console.log('跳过 ' + rel + '：zh-me 中不存在');
-        continue;
-      }
-      const enAbs = path.join(skillRoot, rel);
-      if (!fs.existsSync(enAbs)) {
-        console.log('跳过 ' + rel + '：无英文对应文件（个人新增，无需基准）');
-        continue;
-      }
-      m.translatedFrom[rel] = gitBlobHash(fs.readFileSync(enAbs));
-      done.push(rel);
-    }
-    saveManifest(path.join(meDir, 'manifest.json'), m);
-    console.log('zh-me 已记录基准: ' + (done.join(', ') || '无'));
-  }
-
-  if (refTargets.length) {
-    const m = loadManifest(path.join(refDir, 'manifest.json'));
-    const done = [];
-    for (const rel of refTargets) {
-      const enAbs = path.join(skillRoot, rel);
-      if (!fs.existsSync(enAbs)) {
-        console.log('跳过 ' + rel + '：无英文对应文件');
-        continue;
-      }
-      m.translatedFrom[rel] = gitBlobHash(fs.readFileSync(enAbs));
-      done.push(rel);
-    }
-    saveManifest(path.join(refDir, 'manifest.json'), m);
-    console.log('zh-CN 已记录基准: ' + (done.join(', ') || '无'));
-  }
+function reportLayer(name, result, staleNote) {
+  console.log(
+    name + ': 新鲜 ' + (result.fresh.length + result.identical.length) +
+    ' / 过时 ' + result.stale.length +
+    ' / 个人文件 ' + result.personal.length +
+    (result.stale.length ? staleNote : '')
+  );
+  printList('过时(已照装, 待移植)', result.stale);
 }
 
 function install() {
@@ -231,32 +300,24 @@ function install() {
   printList('更新', updated);
   printList('删除', deleted);
 
-  const meBase = loadManifest(path.join(meDir, 'manifest.json')).translatedFrom;
-  const meResult = checkLayer(
-    [...mine.keys()].filter((rel) => en.has(rel)),
-    meBase,
-    meDir
+  const meRels = [...mine.keys()];
+  reportLayer(
+    '自用层(zh-me)',
+    checkLayer(meRels, loadSources(path.join(meDir, 'manifest.json')), meDir),
+    '（过时文件已照装，移植上游改动后 --record）'
   );
-  console.log(
-    '自用层(zh-me): 新鲜 ' + (meResult.fresh.length + meResult.identical.length) +
-    ' / 过时 ' + meResult.stale.length +
-    (meResult.stale.length ? '（过时文件已照装，参照 zh-CN 移植上游改动后 --record）' : '')
+  reportLayer(
+    '参照层(zh-CN)',
+    checkLayer(refDocs(), loadSources(path.join(refDir, 'manifest.json')), refDir),
+    '（仅提醒，按新英文重译后 --record zh-CN/<文件>）'
   );
-  printList('过时(已照装, 待移植)', meResult.stale);
 
-  const refBase = loadManifest(path.join(refDir, 'manifest.json')).translatedFrom;
-  const refResult = checkLayer(refDocs(), refBase, refDir);
-  console.log(
-    '参照层(zh-CN): 新鲜 ' + (refResult.fresh.length + refResult.identical.length) +
-    ' / 过时 ' + refResult.stale.length +
-    (refResult.stale.length ? '（仅提醒，按新英文重译后 --record zh-CN/<文件>）' : '')
-  );
-  printList('过时(待重译)', refResult.stale);
+  printList('警告: 悬空链接', brokenLinks(mine, image));
 }
 
 const args = process.argv.slice(2);
-if (args.includes('--record')) record(args.filter((a) => !a.startsWith('--')));
+if (args.includes('--record')) record(args.filter((a) => a !== '--record'));
 else if (args.includes('--help') || args.includes('-h')) {
-  console.log('用法: node install.cjs            # 安装自用版并报告两层新鲜度');
-  console.log('      node install.cjs --record [文件|zh-CN/文件|zh-CN]   # 重记基准');
+  console.log('用法: node install.cjs                                   # 安装自用版并报告两层新鲜度');
+  console.log('      node install.cjs --record [zh-CN/]<文件>... [--from <上游文件>...]   # 重记基准');
 } else install();
